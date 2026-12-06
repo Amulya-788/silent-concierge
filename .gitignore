@@ -1,0 +1,19 @@
+# Secrets & local environment
+.env
+.env.*
+
+# Python cache & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local stock photos & zip archives (keep repo lightweight & copyright-clean)
+assets/images/
+*.zip
+
+# Local runtime logs & legacy scratch files
+data/*.csv
+data/edge_live_state.json
+.DS_Store
+Thumbs.db
