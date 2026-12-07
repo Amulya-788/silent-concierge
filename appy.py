@@ -1,23 +1,26 @@
 """
-appy.py — Silent Concierge v5.1 Production FastAPI + PostgreSQL Edge Service
+appy.py — Silent Concierge v5.2 Production FastAPI + PostgreSQL Edge Service
 =============================================================================
-- Pure-NumPy inference via frozen engine.py (Per-Domain Whitened FashionCLIP + 6D Gower)
+- Pure-NumPy inference via engine.py (Per-Domain Whitened FashionCLIP + 6D Gower)
 - Zero Pandas on the hot path; catalog & whitened embeddings preloaded in RAM at startup
-- Auto-reads .env (DATABASE_URL or POSTGRES_USER/PASSWORD/DB/PORT) to connect to Docker Postgres
+- Auto-reads .env (DATABASE_URL or POSTGRES_USER/PASSWORD/DB/PORT) to connect to Postgres
 - Zero raw PII in DB schema, API payloads, or logs (opaque client tokens + week-coarsened dates)
 - Exact-SKU suppression (repulsion_gamma=0.0) + typed floor outcomes (SOLD / PASSED_STYLE / PASSED_FIT)
-- Clean Root (/) + Health (/health) + Interactive Swagger UI (/docs)
+- Size-level boutique inventory + atomic SOLD stock decrement & soft-lock release
+- Monotonic seq BIGSERIAL on client_events for deterministic same-week RETURN netting
+- Constant-time X-Boutique-API-Key auth on all client-data & mutating endpoints
+- GDPR Art. 17 erasure tombstones enforced on every client endpoint (HTTP 410 Gone)
 
 Run locally:
-  python -m uvicorn appy:app --reload --port 8000
+  python -m uvicorn appy:app --host 127.0.0.1 --port 8000
 """
 
 from __future__ import annotations
 
 import asyncio
 import datetime
-import hashlib
 import hmac
+import logging
 import os
 import time
 import uuid
@@ -26,7 +29,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Set, Tuple
 from urllib.parse import quote_plus
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 from catalog_data import DEPARTMENTS, SEASONAL_WORLDS, get_base_catalog
@@ -36,6 +39,8 @@ try:
     import asyncpg  # type: ignore[import-not-found]
 except ImportError:
     asyncpg = None  # type: ignore[assignment]
+
+logger = logging.getLogger("silent_concierge")
 
 
 # ==============================================================================
@@ -72,7 +77,7 @@ def _resolve_database_url() -> str:
 
 
 # ==============================================================================
-# 1. ZERO-PII POSTGRESQL SCHEMA (4 CORE TABLES + ATOMIC RESERVATIONS + ERASURE)
+# 1. ZERO-PII POSTGRESQL SCHEMA (SIZE-LEVEL INVENTORY + MONOTONIC EVENT SEQ)
 # ==============================================================================
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS catalog_items (
@@ -91,20 +96,22 @@ CREATE TABLE IF NOT EXISTS catalog_items (
 CREATE TABLE IF NOT EXISTS boutique_inventory (
     boutique_id         TEXT NOT NULL,
     sku_id              TEXT NOT NULL REFERENCES catalog_items(sku_id),
+    size_code           TEXT NOT NULL DEFAULT 'ONE_SIZE',
     bin_location        TEXT NOT NULL,
     stock_qty           INTEGER NOT NULL CHECK (stock_qty >= 0),
     rfid_last_seen_mins INTEGER NOT NULL DEFAULT 5,
-    PRIMARY KEY (boutique_id, sku_id)
+    PRIMARY KEY (boutique_id, sku_id, size_code)
 );
 
 CREATE INDEX IF NOT EXISTS idx_boutique_instock
-    ON boutique_inventory (boutique_id, sku_id)
+    ON boutique_inventory (boutique_id, sku_id, size_code)
     WHERE stock_qty > 0;
 
 CREATE TABLE IF NOT EXISTS stock_reservations (
     reservation_id  UUID PRIMARY KEY,
     boutique_id     TEXT NOT NULL,
     sku_id          TEXT NOT NULL REFERENCES catalog_items(sku_id),
+    size_code       TEXT NOT NULL DEFAULT 'ONE_SIZE',
     client_token    TEXT NOT NULL,
     sa_terminal_id  TEXT NOT NULL,
     expires_at      TIMESTAMPTZ NOT NULL,
@@ -112,9 +119,10 @@ CREATE TABLE IF NOT EXISTS stock_reservations (
 );
 
 CREATE INDEX IF NOT EXISTS idx_active_reservations
-    ON stock_reservations (boutique_id, sku_id, expires_at);
+    ON stock_reservations (boutique_id, sku_id, size_code, expires_at);
 
 CREATE TABLE IF NOT EXISTS client_events (
+    seq             BIGSERIAL NOT NULL,
     event_id        UUID PRIMARY KEY,
     client_token    TEXT NOT NULL,
     boutique_id     TEXT NOT NULL,
@@ -128,7 +136,7 @@ CREATE TABLE IF NOT EXISTS client_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_client_events_token
-    ON client_events (client_token, event_week);
+    ON client_events (client_token, event_week, seq);
 
 CREATE TABLE IF NOT EXISTS erasure_tombstones (
     client_token    TEXT PRIMARY KEY,
@@ -138,8 +146,31 @@ CREATE TABLE IF NOT EXISTS erasure_tombstones (
 
 _load_dotenv_if_present()
 BOUTIQUE_ID = os.environ.get("BOUTIQUE_ID", "PARIS_AV_MONTAIGNE")
-HMAC_PEPPER = os.environ.get("EDGE_HMAC_PEPPER", "dev-only-rotate-in-hsm").encode("utf-8")
+EDGE_ENV = os.environ.get("EDGE_ENV", "development").strip().lower()
+_DEV_FALLBACK_KEY = "dev-boutique-key-change-me"
+EDGE_API_KEY = os.environ.get("EDGE_API_KEY", "").strip()
 RESERVATION_TTL_SECONDS = 300  # 5-minute atomic runner soft-lock
+GARMENT_SIZES: Tuple[str, ...] = ("FR 34", "FR 36", "FR 38", "FR 40")
+DEFAULT_GARMENT_SIZE = "FR 36"
+
+
+def _active_api_key() -> str:
+    if EDGE_API_KEY:
+        return EDGE_API_KEY
+    if EDGE_ENV == "production":
+        raise RuntimeError("EDGE_API_KEY must be set when EDGE_ENV=production.")
+    return _DEV_FALLBACK_KEY
+
+
+async def verify_api_key(
+    x_boutique_api_key: Optional[str] = Header(default=None, alias="X-Boutique-API-Key"),
+) -> None:
+    expected = _active_api_key()
+    if not x_boutique_api_key or not hmac.compare_digest(x_boutique_api_key, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid X-Boutique-API-Key header.",
+        )
 
 
 def week_coarsened_utc_date() -> datetime.date:
@@ -148,10 +179,17 @@ def week_coarsened_utc_date() -> datetime.date:
     return today - datetime.timedelta(days=today.weekday())
 
 
-def derive_opaque_token(subject_uuid: str) -> str:
-    """Derives an irreversible zero-PII client token via keyed HMAC-SHA256."""
-    digest = hmac.new(HMAC_PEPPER, subject_uuid.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"tok_{digest[:24]}"
+def _normalize_size_code(item: Dict[str, Any], size_code: Optional[str]) -> str:
+    if item["category"] == "Handbags":
+        return "ONE_SIZE"
+    if not size_code or size_code.strip().upper() == "ONE_SIZE":
+        return DEFAULT_GARMENT_SIZE
+    return size_code.strip().upper()
+
+
+def _sql_garment_size(req_sz_norm: str) -> str:
+    """Maps ONE_SIZE requests to DEFAULT_GARMENT_SIZE so Postgres matches RAM fallback parity."""
+    return DEFAULT_GARMENT_SIZE if req_sz_norm == "ONE_SIZE" else req_sz_norm
 
 
 # ==============================================================================
@@ -188,6 +226,7 @@ class SectionRecommendRequest(BaseModel):
 class ReserveRequest(BaseModel):
     client_token: str = Field(..., min_length=4, max_length=64, examples=["tok_quiet_paris"])
     sku_id: str = Field(..., examples=["MV-EVE-702"])
+    size_code: Optional[str] = Field(default=None, max_length=16, examples=["FR 36"])
     sa_terminal_id: str = Field(default="IPAD_SALON_02", max_length=32)
 
 
@@ -217,10 +256,12 @@ class EdgeStore:
 
         # Local fallback state (guarded by asyncio.Lock for atomic reservation parity)
         self._lock = asyncio.Lock()
+        self._seq_counter: int = 0
         self._events: List[Dict[str, Any]] = []
         self._reservations: List[Dict[str, Any]] = []
         self._erased_tokens: Set[str] = set()
-        self._inventory: Dict[str, Dict[str, Any]] = {}
+        # Keyed by (sku_id, size_code)
+        self._inventory: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     @staticmethod
     def _demo_seed_histories() -> Dict[str, List[Tuple[str, str, bool]]]:
@@ -247,19 +288,28 @@ class EdgeStore:
             ],
         }
 
+    @staticmethod
+    def _seed_sizes_for_item(item: Dict[str, Any]) -> Tuple[str, ...]:
+        return ("ONE_SIZE",) if item["category"] == "Handbags" else GARMENT_SIZES
+
     async def startup(self) -> None:
+        # Fail fast if production mode is missing an API key
+        _active_api_key()
+
         # 1. Preload 64-SKU catalog & per-domain whitened FashionCLIP embeddings into RAM once
         self.catalog = get_base_catalog()
         self.catalog_by_sku = {c["sku_id"]: c for c in self.catalog}
         emb_map = load_visual_embeddings(whitened=True)
         self.whitened_emb_count = sum(1 for s in self.catalog_by_sku if s in emb_map)
 
+        self._inventory.clear()
         for item in self.catalog:
-            self._inventory[item["sku_id"]] = {
-                "bin_location": item["bin_location"],
-                "stock_qty": int(item["stock_qty"]),
-                "rfid_last_seen_mins": int(item["rfid_last_seen_mins"]),
-            }
+            for sz in self._seed_sizes_for_item(item):
+                self._inventory[(item["sku_id"], sz)] = {
+                    "bin_location": item["bin_location"],
+                    "stock_qty": int(item["stock_qty"]),
+                    "rfid_last_seen_mins": int(item["rfid_last_seen_mins"]),
+                }
 
         # 2. Connect to PostgreSQL automatically using .env (DATABASE_URL or POSTGRES_*)
         db_url = _resolve_database_url()
@@ -276,13 +326,12 @@ class EdgeStore:
                 return
             except Exception as exc:
                 self.pool = None
-                self.db_status_note = (
-                    f"Postgres unreachable ({type(exc).__name__}: {exc}); using RAM fallback"
-                )
+                logger.warning("Postgres startup failed (%s: %s); falling back to RAM.", type(exc).__name__, exc)
+                self.db_status_note = "Postgres unavailable; using RAM fallback"
         elif db_url and asyncpg is None:
-            self.db_status_note = "asyncpg not installed (run: python -m pip install asyncpg)"
+            self.db_status_note = "asyncpg driver not installed; using RAM fallback"
         else:
-            self.db_status_note = "No POSTGRES_* or DATABASE_URL found in .env; using RAM fallback"
+            self.db_status_note = "Database config missing; using RAM fallback"
 
         self._seed_demo_tokens_memory()
         self.storage_mode = "memory_fallback"
@@ -311,19 +360,21 @@ class EdgeStore:
                 int(item["price"]),
                 [int(v) for v in item["vector"]],
             )
-            await conn.execute(
-                """
-                INSERT INTO boutique_inventory (
-                    boutique_id, sku_id, bin_location, stock_qty, rfid_last_seen_mins
-                ) VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (boutique_id, sku_id) DO NOTHING
-                """,
-                BOUTIQUE_ID,
-                item["sku_id"],
-                item["bin_location"],
-                int(item["stock_qty"]),
-                int(item["rfid_last_seen_mins"]),
-            )
+            for sz in self._seed_sizes_for_item(item):
+                await conn.execute(
+                    """
+                    INSERT INTO boutique_inventory (
+                        boutique_id, sku_id, size_code, bin_location, stock_qty, rfid_last_seen_mins
+                    ) VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (boutique_id, sku_id, size_code) DO NOTHING
+                    """,
+                    BOUTIQUE_ID,
+                    item["sku_id"],
+                    sz,
+                    item["bin_location"],
+                    int(item["stock_qty"]),
+                    int(item["rfid_last_seen_mins"]),
+                )
 
         existing_events = int(await conn.fetchval("SELECT COUNT(*) FROM client_events"))
         if existing_events == 0:
@@ -348,12 +399,16 @@ class EdgeStore:
                         )
 
     def _seed_demo_tokens_memory(self) -> None:
+        self._events.clear()
+        self._seq_counter = 0
         wk = week_coarsened_utc_date()
         for tok, entries in self._demo_seed_histories().items():
             for sku_id, sz, is_gift in entries:
                 if sku_id in self.catalog_by_sku:
+                    self._seq_counter += 1
                     self._events.append(
                         {
+                            "seq": self._seq_counter,
                             "event_id": str(uuid.uuid4()),
                             "client_token": tok,
                             "boutique_id": BOUTIQUE_ID,
@@ -378,9 +433,10 @@ class EdgeStore:
         self, client_token: str, requested_size: Optional[str] = None
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, str]]:
         """
-        Reconstructs active personal purchase history (netting out returns) and exact-SKU suppressions:
+        Reconstructs active personal purchase history (netting out returns in deterministic
+        seq order while matching size_code & gift flag) and exact-SKU suppressions:
         - PURCHASE / SOLD -> increments net ownership (gift flag preserved for quarantine)
-        - RETURN          -> nets out prior purchase (0% return poisoning)
+        - RETURN          -> nets out matching prior purchase (size + gift aware, even same-week)
         - PASSED_STYLE    -> exact-SKU suppression (never re-pitched)
         - PASSED_FIT      -> suppresses ONLY if requested_size matches the failed size_code;
                              otherwise stays eligible with an SA fit advisory note
@@ -389,27 +445,31 @@ class EdgeStore:
             async with self.pool.acquire() as conn:
                 rows = await conn.fetch(
                     """
-                    SELECT sku_id, event_type, size_code, is_gift
+                    SELECT seq, sku_id, event_type, size_code, is_gift
                     FROM client_events
                     WHERE client_token = $1
-                    ORDER BY event_week ASC, event_id ASC
+                    ORDER BY event_week ASC, seq ASC
                     """,
                     client_token,
                 )
                 events = [dict(r) for r in rows]
         else:
-            events = [e for e in self._events if e["client_token"] == client_token]
+            events = sorted(
+                (e for e in self._events if e["client_token"] == client_token),
+                key=lambda e: (e["event_week"], e["seq"]),
+            )
 
         net_owned_stack: Dict[str, List[Dict[str, Any]]] = {}
         suppressed_skus: Set[str] = set()
         fit_notes: Dict[str, str] = {}
+        req_sz_norm = requested_size.strip().upper() if requested_size else None
 
         for ev in events:
             sku = str(ev["sku_id"])
             if sku not in self.catalog_by_sku:
                 continue
             etype = str(ev["event_type"])
-            sz = str(ev.get("size_code", "ONE_SIZE"))
+            sz = str(ev.get("size_code", "ONE_SIZE")).strip().upper()
             is_gift = bool(ev.get("is_gift", False))
 
             if etype in ("PURCHASE", "SOLD"):
@@ -419,12 +479,32 @@ class EdgeStore:
                 item_rec["purchased_size"] = sz
                 net_owned_stack.setdefault(sku, []).append(item_rec)
             elif etype == "RETURN":
-                if net_owned_stack.get(sku):
-                    net_owned_stack[sku].pop()
+                stack = net_owned_stack.get(sku)
+                if stack:
+                    # Prefer exact (size, is_gift) match, then size match, then latest entry
+                    exact_idx = next(
+                        (
+                            i
+                            for i in range(len(stack) - 1, -1, -1)
+                            if stack[i].get("purchased_size") == sz
+                            and bool(stack[i].get("is_gift", False)) == is_gift
+                        ),
+                        None,
+                    )
+                    if exact_idx is None:
+                        exact_idx = next(
+                            (
+                                i
+                                for i in range(len(stack) - 1, -1, -1)
+                                if stack[i].get("purchased_size") == sz
+                            ),
+                            len(stack) - 1,
+                        )
+                    stack.pop(exact_idx)
             elif etype == "PASSED_STYLE":
                 suppressed_skus.add(sku)
             elif etype == "PASSED_FIT":
-                if requested_size is not None and sz.upper() == requested_size.upper():
+                if req_sz_norm is not None and sz == req_sz_norm:
                     suppressed_skus.add(sku)
                 else:
                     fit_notes[sku] = f"Prior fit pass in {sz}; check alternate size or atelier alteration."
@@ -436,19 +516,38 @@ class EdgeStore:
         suppressed_items = [self.catalog_by_sku[s] for s in sorted(suppressed_skus)]
         return purchases, suppressed_items, fit_notes
 
-    async def get_active_reservations_map(self) -> Dict[str, int]:
+    async def get_active_reservations_map(
+        self, requested_size: Optional[str] = None
+    ) -> Dict[str, int]:
         now = datetime.datetime.now(datetime.timezone.utc)
+        req_sz_norm = requested_size.strip().upper() if requested_size else None
+
         if self.pool is not None:
             async with self.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT sku_id, COUNT(*)::INT AS qty
-                    FROM stock_reservations
-                    WHERE boutique_id = $1 AND expires_at > NOW()
-                    GROUP BY sku_id
-                    """,
-                    BOUTIQUE_ID,
-                )
+                if req_sz_norm is not None:
+                    garment_sz = _sql_garment_size(req_sz_norm)
+                    rows = await conn.fetch(
+                        """
+                        SELECT sku_id, COUNT(*)::INT AS qty
+                        FROM stock_reservations
+                        WHERE boutique_id = $1
+                          AND expires_at > NOW()
+                          AND size_code IN ($2, 'ONE_SIZE')
+                        GROUP BY sku_id
+                        """,
+                        BOUTIQUE_ID,
+                        garment_sz,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT sku_id, COUNT(*)::INT AS qty
+                        FROM stock_reservations
+                        WHERE boutique_id = $1 AND expires_at > NOW()
+                        GROUP BY sku_id
+                        """,
+                        BOUTIQUE_ID,
+                    )
                 return {str(r["sku_id"]): int(r["qty"]) for r in rows}
 
         async with self._lock:
@@ -456,41 +555,101 @@ class EdgeStore:
             counts: Dict[str, int] = {}
             for r in self._reservations:
                 sku = str(r["sku_id"])
+                if req_sz_norm is not None:
+                    expected_sz = _normalize_size_code(self.catalog_by_sku[sku], req_sz_norm)
+                    if r["size_code"] != expected_sz:
+                        continue
                 counts[sku] = counts.get(sku, 0) + 1
             return counts
 
-    async def get_live_catalog_pool(self) -> List[Dict[str, Any]]:
+    async def get_live_catalog_pool(
+        self, requested_size: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        req_sz_norm = requested_size.strip().upper() if requested_size else None
+        inv_by_sku_sz: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        inv_agg: Dict[str, Dict[str, Any]] = {}
+
         if self.pool is not None:
             async with self.pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT sku_id, bin_location, stock_qty, rfid_last_seen_mins
-                    FROM boutique_inventory
-                    WHERE boutique_id = $1
-                    """,
-                    BOUTIQUE_ID,
-                )
-                inv_map = {str(r["sku_id"]): dict(r) for r in rows}
+                if req_sz_norm is not None:
+                    garment_sz = _sql_garment_size(req_sz_norm)
+                    rows = await conn.fetch(
+                        """
+                        SELECT sku_id, size_code, bin_location, stock_qty, rfid_last_seen_mins
+                        FROM boutique_inventory
+                        WHERE boutique_id = $1 AND size_code IN ($2, 'ONE_SIZE')
+                        """,
+                        BOUTIQUE_ID,
+                        garment_sz,
+                    )
+                    inv_by_sku_sz = {(str(r["sku_id"]), str(r["size_code"])): dict(r) for r in rows}
+                else:
+                    rows = await conn.fetch(
+                        """
+                        SELECT sku_id,
+                               MIN(bin_location) AS bin_location,
+                               SUM(stock_qty)::INT AS stock_qty,
+                               MIN(rfid_last_seen_mins)::INT AS rfid_last_seen_mins
+                        FROM boutique_inventory
+                        WHERE boutique_id = $1
+                        GROUP BY sku_id
+                        """,
+                        BOUTIQUE_ID,
+                    )
+                    inv_agg = {str(r["sku_id"]): dict(r) for r in rows}
         else:
-            inv_map = self._inventory
+            if req_sz_norm is not None:
+                inv_by_sku_sz = self._inventory
+            else:
+                for (sku, _sz), rec in self._inventory.items():
+                    if sku not in inv_agg:
+                        inv_agg[sku] = {
+                            "bin_location": rec["bin_location"],
+                            "stock_qty": int(rec["stock_qty"]),
+                            "rfid_last_seen_mins": int(rec["rfid_last_seen_mins"]),
+                        }
+                    else:
+                        inv_agg[sku]["stock_qty"] += int(rec["stock_qty"])
+                        inv_agg[sku]["rfid_last_seen_mins"] = min(
+                            inv_agg[sku]["rfid_last_seen_mins"], int(rec["rfid_last_seen_mins"])
+                        )
 
         pool: List[Dict[str, Any]] = []
         for base in self.catalog:
             item = dict(base)
-            inv = inv_map.get(item["sku_id"])
-            if inv is not None:
-                item["bin_location"] = str(inv["bin_location"])
-                item["stock_qty"] = int(inv["stock_qty"])
-                item["rfid_last_seen_mins"] = int(inv["rfid_last_seen_mins"])
+            if req_sz_norm is not None:
+                target_sz = _normalize_size_code(item, req_sz_norm)
+                inv = inv_by_sku_sz.get((item["sku_id"], target_sz))
+                item["checked_size"] = target_sz
+                if inv is not None:
+                    item["bin_location"] = str(inv["bin_location"])
+                    item["stock_qty"] = int(inv["stock_qty"])
+                    item["rfid_last_seen_mins"] = int(inv["rfid_last_seen_mins"])
+                else:
+                    item["stock_qty"] = 0
+            else:
+                inv = inv_agg.get(item["sku_id"])
+                item["checked_size"] = "ALL_SIZES" if item["category"] != "Handbags" else "ONE_SIZE"
+                if inv is not None:
+                    item["bin_location"] = str(inv["bin_location"])
+                    item["stock_qty"] = int(inv["stock_qty"])
+                    item["rfid_last_seen_mins"] = int(inv["rfid_last_seen_mins"])
             pool.append(item)
         return pool
 
     async def reserve_sku_atomic(
-        self, client_token: str, sku_id: str, sa_terminal_id: str
+        self, client_token: str, sku_id: str, size_code: Optional[str], sa_terminal_id: str
     ) -> Dict[str, Any]:
-        if sku_id not in self.catalog_by_sku:
+        if await self.is_erased(client_token):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Client token erased under GDPR Art. 17 tombstone.",
+            )
+        item = self.catalog_by_sku.get(sku_id)
+        if item is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Unknown SKU: {sku_id}")
 
+        norm_size = _normalize_size_code(item, size_code)
         res_id = uuid.uuid4()
         now = datetime.datetime.now(datetime.timezone.utc)
         expires_at = now + datetime.timedelta(seconds=RESERVATION_TTL_SECONDS)
@@ -502,39 +661,45 @@ class EdgeStore:
                         """
                         SELECT stock_qty, bin_location, rfid_last_seen_mins
                         FROM boutique_inventory
-                        WHERE boutique_id = $1 AND sku_id = $2
+                        WHERE boutique_id = $1 AND sku_id = $2 AND size_code = $3
                         FOR UPDATE
                         """,
                         BOUTIQUE_ID,
                         sku_id,
+                        norm_size,
                     )
                     if inv_row is None:
-                        raise HTTPException(status_code=404, detail="SKU not stocked in this boutique.")
+                        raise HTTPException(
+                            status_code=404,
+                            detail=f"SKU {sku_id} in size {norm_size} is not stocked in this boutique.",
+                        )
                     active_cnt = int(
                         await conn.fetchval(
                             """
                             SELECT COUNT(*) FROM stock_reservations
-                            WHERE boutique_id = $1 AND sku_id = $2 AND expires_at > NOW()
+                            WHERE boutique_id = $1 AND sku_id = $2 AND size_code = $3 AND expires_at > NOW()
                             """,
                             BOUTIQUE_ID,
                             sku_id,
+                            norm_size,
                         )
                     )
                     stock_qty = int(inv_row["stock_qty"])
                     if active_cnt >= stock_qty:
                         raise HTTPException(
                             status_code=status.HTTP_409_CONFLICT,
-                            detail=f"All {stock_qty} unit(s) of {sku_id} are currently soft-locked by another SA.",
+                            detail=f"All {stock_qty} unit(s) of {sku_id} ({norm_size}) are currently soft-locked.",
                         )
                     await conn.execute(
                         """
                         INSERT INTO stock_reservations (
-                            reservation_id, boutique_id, sku_id, client_token, sa_terminal_id, expires_at
-                        ) VALUES ($1, $2, $3, $4, $5, $6)
+                            reservation_id, boutique_id, sku_id, size_code, client_token, sa_terminal_id, expires_at
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
                         """,
                         res_id,
                         BOUTIQUE_ID,
                         sku_id,
+                        norm_size,
                         client_token,
                         sa_terminal_id,
                         expires_at,
@@ -544,22 +709,33 @@ class EdgeStore:
         else:
             async with self._lock:
                 self._reservations = [r for r in self._reservations if r["expires_at"] > now]
-                inv = self._inventory[sku_id]
+                inv = self._inventory.get((sku_id, norm_size))
+                if inv is None:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"SKU {sku_id} in size {norm_size} is not stocked in this boutique.",
+                    )
                 stock_qty = int(inv["stock_qty"])
-                active_cnt = sum(1 for r in self._reservations if r["sku_id"] == sku_id)
+                active_cnt = sum(
+                    1
+                    for r in self._reservations
+                    if r["sku_id"] == sku_id and r["size_code"] == norm_size
+                )
                 if active_cnt >= stock_qty:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
-                        detail=f"All {stock_qty} unit(s) of {sku_id} are currently soft-locked by another SA.",
+                        detail=f"All {stock_qty} unit(s) of {sku_id} ({norm_size}) are currently soft-locked.",
                     )
                 self._reservations.append(
                     {
                         "reservation_id": str(res_id),
                         "boutique_id": BOUTIQUE_ID,
                         "sku_id": sku_id,
+                        "size_code": norm_size,
                         "client_token": client_token,
                         "sa_terminal_id": sa_terminal_id,
                         "expires_at": expires_at,
+                        "created_at": now,
                     }
                 )
                 remaining = stock_qty - (active_cnt + 1)
@@ -568,6 +744,7 @@ class EdgeStore:
         return {
             "reservation_id": str(res_id),
             "sku_id": sku_id,
+            "size_code": norm_size,
             "bin_location": bin_loc,
             "remaining_available_qty": remaining,
             "expires_at_utc": expires_at.isoformat(),
@@ -575,49 +752,118 @@ class EdgeStore:
         }
 
     async def record_event(self, req: OutcomeRequest) -> Dict[str, Any]:
-        if req.sku_id not in self.catalog_by_sku:
+        if await self.is_erased(req.client_token):
+            raise HTTPException(
+                status_code=status.HTTP_410_GONE,
+                detail="Client token erased under GDPR Art. 17 tombstone.",
+            )
+        item = self.catalog_by_sku.get(req.sku_id)
+        if item is None:
             raise HTTPException(status_code=404, detail=f"Unknown SKU: {req.sku_id}")
 
+        norm_size = _normalize_size_code(item, req.size_code)
         ev_id = uuid.uuid4()
         wk = week_coarsened_utc_date()
+        stock_decremented = False
+        reservation_released = False
+
         if self.pool is not None:
             async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO client_events (
-                        event_id, client_token, boutique_id, sku_id, event_type, size_code, is_gift, event_week
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                    """,
-                    ev_id,
-                    req.client_token,
-                    BOUTIQUE_ID,
-                    req.sku_id,
-                    req.event_type,
-                    req.size_code,
-                    req.is_gift,
-                    wk,
-                )
+                async with conn.transaction():
+                    await conn.execute(
+                        """
+                        INSERT INTO client_events (
+                            event_id, client_token, boutique_id, sku_id, event_type, size_code, is_gift, event_week
+                        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                        """,
+                        ev_id,
+                        req.client_token,
+                        BOUTIQUE_ID,
+                        req.sku_id,
+                        req.event_type,
+                        norm_size,
+                        req.is_gift,
+                        wk,
+                    )
+                    if req.event_type == "SOLD":
+                        updated = await conn.fetchrow(
+                            """
+                            UPDATE boutique_inventory
+                            SET stock_qty = stock_qty - 1
+                            WHERE boutique_id = $1
+                              AND sku_id = $2
+                              AND size_code = $3
+                              AND stock_qty > 0
+                            RETURNING stock_qty
+                            """,
+                            BOUTIQUE_ID,
+                            req.sku_id,
+                            norm_size,
+                        )
+                        stock_decremented = updated is not None
+                        released = await conn.fetchrow(
+                            """
+                            DELETE FROM stock_reservations
+                            WHERE reservation_id = (
+                                SELECT reservation_id FROM stock_reservations
+                                WHERE boutique_id = $1
+                                  AND sku_id = $2
+                                  AND size_code = $3
+                                  AND client_token = $4
+                                  AND expires_at > NOW()
+                                ORDER BY created_at ASC
+                                LIMIT 1
+                            )
+                            RETURNING reservation_id
+                            """,
+                            BOUTIQUE_ID,
+                            req.sku_id,
+                            norm_size,
+                            req.client_token,
+                        )
+                        reservation_released = released is not None
         else:
+            now = datetime.datetime.now(datetime.timezone.utc)
             async with self._lock:
+                self._seq_counter += 1
                 self._events.append(
                     {
+                        "seq": self._seq_counter,
                         "event_id": str(ev_id),
                         "client_token": req.client_token,
                         "boutique_id": BOUTIQUE_ID,
                         "sku_id": req.sku_id,
                         "event_type": req.event_type,
-                        "size_code": req.size_code,
+                        "size_code": norm_size,
                         "is_gift": req.is_gift,
                         "event_week": wk,
                     }
                 )
+                if req.event_type == "SOLD":
+                    inv = self._inventory.get((req.sku_id, norm_size))
+                    if inv is not None and int(inv["stock_qty"]) > 0:
+                        inv["stock_qty"] = int(inv["stock_qty"]) - 1
+                        stock_decremented = True
+                    for idx, r in enumerate(self._reservations):
+                        if (
+                            r["sku_id"] == req.sku_id
+                            and r["size_code"] == norm_size
+                            and r["client_token"] == req.client_token
+                            and r["expires_at"] > now
+                        ):
+                            self._reservations.pop(idx)
+                            reservation_released = True
+                            break
 
         return {
             "event_id": str(ev_id),
             "client_token": req.client_token,
             "sku_id": req.sku_id,
+            "size_code": norm_size,
             "event_type": req.event_type,
             "event_week": wk.isoformat(),
+            "stock_decremented": stock_decremented,
+            "reservation_released": reservation_released,
             "privacy_note": "Week-coarsened append-only event recorded with zero raw PII.",
         }
 
@@ -663,8 +909,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(
-    title="Silent Concierge v5.1 — Edge Clienteling API",
-    version="5.1.0",
+    title="Silent Concierge v5.2 — Edge Clienteling API",
+    version="5.2.0",
     description="Zero-PII sub-50ms luxury recommendation engine (Whitened FashionCLIP + 6D Gower).",
     lifespan=lifespan,
 )
@@ -706,6 +952,7 @@ def _serialize_card(
             "anchor_name": rec["anchor_item"]["name"],
             "already_owned": rec["already_owned"],
             "suppressed_exact_pass": rec["is_disliked"],
+            "checked_size": rec.get("checked_size"),
             "bin_location": rec["bin_location"],
             "available_qty": rec["available_qty"],
             "stock_qty": rec["stock_qty"],
@@ -723,7 +970,7 @@ def _serialize_card(
 @app.get("/")
 async def root_info() -> Dict[str, Any]:
     return {
-        "service": "Silent Concierge v5.1 Edge API",
+        "service": "Silent Concierge v5.2 Edge API",
         "boutique_id": BOUTIQUE_ID,
         "storage_mode": store.storage_mode,
         "db_status_note": store.db_status_note,
@@ -742,10 +989,11 @@ async def health_check() -> Dict[str, Any]:
         "catalog_skus": len(store.catalog),
         "fashionclip_whitened_skus": store.whitened_emb_count,
         "default_repulsion_gamma": 0.0,
+        "auth_enforced": True,
     }
 
 
-@app.post("/walkin")
+@app.post("/walkin", dependencies=[Depends(verify_api_key)])
 async def salon_walkin(req: WalkinRequest) -> Dict[str, Any]:
     t0 = time.perf_counter_ns()
     if await store.is_erased(req.client_token):
@@ -771,7 +1019,7 @@ async def salon_walkin(req: WalkinRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/recommend/global")
+@app.post("/recommend/global", dependencies=[Depends(verify_api_key)])
 async def recommend_global(req: GlobalRecommendRequest) -> Dict[str, Any]:
     t0 = time.perf_counter_ns()
     if await store.is_erased(req.client_token):
@@ -780,8 +1028,8 @@ async def recommend_global(req: GlobalRecommendRequest) -> Dict[str, Any]:
     purchases, suppressed, fit_notes = await store.load_client_state(
         req.client_token, requested_size=req.requested_size
     )
-    reservations = await store.get_active_reservations_map()
-    candidate_pool = await store.get_live_catalog_pool()
+    reservations = await store.get_active_reservations_map(requested_size=req.requested_size)
+    candidate_pool = await store.get_live_catalog_pool(requested_size=req.requested_size)
 
     out = run_challenger_engine(
         purchases=purchases,
@@ -804,6 +1052,7 @@ async def recommend_global(req: GlobalRecommendRequest) -> Dict[str, Any]:
     total_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
     return {
         "client_token": req.client_token,
+        "requested_size": req.requested_size,
         "client_safe_lookbook": req.client_safe_lookbook,
         "engine_latency_ms": out["latency_ms"],
         "total_endpoint_ms": total_ms,
@@ -819,7 +1068,7 @@ async def recommend_global(req: GlobalRecommendRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/recommend/section")
+@app.post("/recommend/section", dependencies=[Depends(verify_api_key)])
 async def recommend_section(req: SectionRecommendRequest) -> Dict[str, Any]:
     t0 = time.perf_counter_ns()
     if await store.is_erased(req.client_token):
@@ -835,8 +1084,8 @@ async def recommend_section(req: SectionRecommendRequest) -> Dict[str, Any]:
     purchases, suppressed, fit_notes = await store.load_client_state(
         req.client_token, requested_size=req.requested_size
     )
-    reservations = await store.get_active_reservations_map()
-    candidate_pool = await store.get_live_catalog_pool()
+    reservations = await store.get_active_reservations_map(requested_size=req.requested_size)
+    candidate_pool = await store.get_live_catalog_pool(requested_size=req.requested_size)
     target_sections = [req.section_value] if req.section_value is not None else valid_sections
 
     sections_payload: Dict[str, Any] = {}
@@ -870,6 +1119,7 @@ async def recommend_section(req: SectionRecommendRequest) -> Dict[str, Any]:
     total_ms = round((time.perf_counter_ns() - t0) / 1e6, 3)
     return {
         "client_token": req.client_token,
+        "requested_size": req.requested_size,
         "section_field": req.section_field,
         "client_safe_lookbook": req.client_safe_lookbook,
         "total_endpoint_ms": total_ms,
@@ -877,16 +1127,18 @@ async def recommend_section(req: SectionRecommendRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/reserve")
+@app.post("/reserve", dependencies=[Depends(verify_api_key)])
 async def reserve_for_salon(req: ReserveRequest) -> Dict[str, Any]:
-    return await store.reserve_sku_atomic(req.client_token, req.sku_id, req.sa_terminal_id)
+    return await store.reserve_sku_atomic(
+        req.client_token, req.sku_id, req.size_code, req.sa_terminal_id
+    )
 
 
-@app.post("/outcome")
+@app.post("/outcome", dependencies=[Depends(verify_api_key)])
 async def log_floor_outcome(req: OutcomeRequest) -> Dict[str, Any]:
     return await store.record_event(req)
 
 
-@app.post("/erasure")
+@app.post("/erasure", dependencies=[Depends(verify_api_key)])
 async def gdpr_erasure(req: ErasureRequest) -> Dict[str, Any]:
     return await store.erase_client(req.client_token)

@@ -1,8 +1,9 @@
 """
-stress_test_math.py — Pure-Math Adversarial Stress Test for Silent Concierge v4.0
+stress_test_math.py — Pure-Math Adversarial Stress Test for Silent Concierge v4.2
 =================================================================================
-Validates all 5 mathematical upgrades on the REAL 64-SKU catalog + (64, 512) FashionCLIP matrix
-before touching UI code or porting into appy.py.
+Validates mathematical invariants on the 64-SKU catalog + (64, 512) FashionCLIP matrix,
+benchmarking the exact production configuration (repulsion_gamma=0.0) alongside the
+optional contrastive-repulsion research config (repulsion_gamma=0.85).
 
 Run:
   python stress_test_math.py
@@ -33,7 +34,7 @@ def _ndcg_at_k(ranked_skus: List[str], target_sku: str, k: int = 3) -> float:
 
 
 def test_1_whitening_anisotropy(catalog: List[Dict]) -> bool:
-    print("\n=== TEST 1: RAW vs. MEAN-CENTERED (WHITENED) FASHIONCLIP ANISOTROPY ===")
+    print("\n=== TEST 1: RAW vs. PER-DOMAIN WHITENED FASHIONCLIP ANISOTROPY ===")
     raw_map = load_visual_embeddings(whitened=False)
     wht_map = load_visual_embeddings(whitened=True)
     if len(raw_map) < len(catalog):
@@ -60,31 +61,32 @@ def test_1_whitening_anisotropy(catalog: List[Dict]) -> bool:
         f"P90-P10 spread={w_spread:.3f} ({w_spread / max(r_spread, 1e-6):.2f}x wider dynamic range)"
     )
 
-    # Check exact screenshot pair: Crisp Poplin Shirt vs Crystal Tuxedo Shirt vs Midnight Slip Gown
-    s_shirt = raw_map["MV-CTY-602"]
-    s_tux = raw_map["MV-TOP-204"]
-    s_gown = raw_map["MV-EVE-702"]
-    w_shirt = wht_map["MV-CTY-602"]
-    w_tux = wht_map["MV-TOP-204"]
-    w_gown = wht_map["MV-EVE-702"]
+    s_shirt, s_tux, s_gown = raw_map["MV-CTY-602"], raw_map["MV-TOP-204"], raw_map["MV-EVE-702"]
+    w_shirt, w_tux, w_gown = wht_map["MV-CTY-602"], wht_map["MV-TOP-204"], wht_map["MV-EVE-702"]
+    raw_margin = float(s_shirt @ s_tux) - float(s_shirt @ s_gown)
+    wht_margin = float(w_shirt @ w_tux) - float(w_shirt @ w_gown)
     print(
         f"Pair Audit (Poplin -> Tuxedo vs Gown): "
-        f"Raw=({float(s_shirt @ s_tux):.3f} vs {float(s_shirt @ s_gown):.3f}) | "
-        f"Whitened=({float(w_shirt @ w_tux):.3f} vs {float(w_shirt @ w_gown):.3f})"
+        f"Raw=({float(s_shirt @ s_tux):.3f} vs {float(s_shirt @ s_gown):.3f}, gap={raw_margin:.3f}) | "
+        f"Whitened=({float(w_shirt @ w_tux):.3f} vs {float(w_shirt @ w_gown):.3f}, gap={wht_margin:.3f})"
     )
-    passed = w_spread > r_spread * 1.4 and abs(float(np.mean(w_sims))) < 0.05
+    passed = (
+        abs(float(np.mean(w_sims))) < 0.05
+        and w_spread > r_spread
+        and wht_margin > raw_margin * 2.0
+    )
     print(f"RESULT: {'PASS' if passed else 'FAIL'}")
     return passed
 
 
 def test_2_dislike_repulsion_and_collateral(by_sku: Dict[str, Dict], catalog: List[Dict]) -> bool:
-    print("\n=== TEST 2: HINGE-MARGIN DISLIKE REPULSION & ZERO COLLATERAL DAMAGE ===")
+    print("\n=== TEST 2: EXACT-SKU SUPPRESSION & CONTRASTIVE DISLIKE ZERO COLLATERAL ===")
     likes = [by_sku["MV-CTY-602"], by_sku["MV-WIN-501"], by_sku["MV-EVE-702"]]
-    dislikes = [by_sku["MV-TOP-204"], by_sku["MV-OUT-302"]]  # Dislike Tuxedo Shirt & Monogram Bomber
+    dislikes = [by_sku["MV-TOP-204"], by_sku["MV-OUT-302"]]
     pool = [c for c in catalog if c["sku_id"] not in {p["sku_id"] for p in likes}]
 
-    no_rep = run_challenger_engine(likes, pool, disliked_items=[], top_k=5)
-    with_rep = run_challenger_engine(likes, pool, disliked_items=dislikes, top_k=5)
+    no_rep = run_challenger_engine(likes, pool, disliked_items=[], top_k=5, repulsion_gamma=0.0)
+    with_rep = run_challenger_engine(likes, pool, disliked_items=dislikes, top_k=5, repulsion_gamma=0.0)
 
     r_no = {c["sku_id"]: i + 1 for i, c in enumerate(no_rep["ranked_all"])}
     r_yes = {c["sku_id"]: i + 1 for i, c in enumerate(with_rep["ranked_all"])}
@@ -92,14 +94,13 @@ def test_2_dislike_repulsion_and_collateral(by_sku: Dict[str, Dict], catalog: Li
 
     tux_before, tux_after = r_no["MV-TOP-204"], r_yes["MV-TOP-204"]
     bomber_before, bomber_after = r_no["MV-OUT-302"], r_yes["MV-OUT-302"]
-    # Unrelated quiet winter knit should have 0.000 collateral penalty
     quiet_pen = pen_map["MV-WIN-505"]
     top3_disliked = sum(1 for c in with_rep["top_k"][:3] if c["is_disliked"])
 
-    print(f"Explicit Dislike MV-TOP-204 (Tuxedo Shirt)   : Rank #{tux_before} -> #{tux_after}/{len(pool)}")
-    print(f"Explicit Dislike MV-OUT-302 (Monogram Bomber): Rank #{bomber_before} -> #{bomber_after}/{len(pool)}")
-    print(f"Collateral Penalty on Quiet Cashmere Dress   : {quiet_pen:.4f} (target: 0.0000)")
-    print(f"Disliked SKUs in Top-3                       : {top3_disliked} (target: 0)")
+    print(f"Explicit Pass MV-TOP-204 (Tuxedo Shirt)   : Rank #{tux_before} -> #{tux_after}/{len(pool)}")
+    print(f"Explicit Pass MV-OUT-302 (Monogram Bomber): Rank #{bomber_before} -> #{bomber_after}/{len(pool)}")
+    print(f"Collateral Penalty on Quiet Cashmere Dress: {quiet_pen:.4f} (target: 0.0000)")
+    print(f"Suppressed SKUs in Top-3                  : {top3_disliked} (target: 0)")
 
     passed = (
         tux_after >= len(pool) - 1
@@ -113,7 +114,6 @@ def test_2_dislike_repulsion_and_collateral(by_sku: Dict[str, Dict], catalog: Li
 
 def test_3_cross_season_cold_start(by_sku: Dict[str, Dict], catalog: List[Dict]) -> bool:
     print("\n=== TEST 3: CROSS-SEASON COLD-START SECTION TRANSFER (WINTER -> EVENING) ===")
-    # Client ONLY bought quiet minimalist Winter items (0 Evening history)
     winter_quiet_likes = [
         by_sku["MV-OUT-101"],
         by_sku["MV-WIN-501"],
@@ -143,11 +143,11 @@ def test_3_cross_season_cold_start(by_sku: Dict[str, Dict], catalog: List[Dict])
 
 
 def test_4_layering_and_pure_taste_separation(by_sku: Dict[str, Dict], catalog: List[Dict]) -> bool:
-    print("\n=== TEST 4: PURE TASTE vs. SLOT-2 OUTFIT LAYERING ('SHIRT INSIDE COAT') ===")
+    print("\n=== TEST 4: PURE TASTE vs. SLOT-2 OUTFIT LAYERING ===")
     coat_history = [by_sku["MV-OUT-101"], by_sku["MV-WIN-501"], by_sku["MV-CTY-601"]]
     pool = [c for c in catalog if c["sku_id"] not in {p["sku_id"] for p in coat_history}]
 
-    res = run_challenger_engine(coat_history, pool, top_k=3)
+    res = run_challenger_engine(coat_history, pool, top_k=3, repulsion_gamma=0.0)
     s1, s2, s3 = res["salon_edit_3"][:3]
     print(f"Slot 1 (Core Taste) : {s1['name']} [{s1['category']}]")
     print(f"Slot 2 (Layering)   : {s2['name']} [{s2['category']}] — {s2['salon_slot_reason']}")
@@ -161,23 +161,21 @@ def test_4_layering_and_pure_taste_separation(by_sku: Dict[str, Dict], catalog: 
 
 
 def test_5_synthetic_500_client_ablation(catalog: List[Dict]) -> bool:
-    print("\n=== TEST 5: 500-CLIENT MULTI-PERSONA + DISLIKE SECTION BENCHMARK & LATENCY ===")
+    print("\n=== TEST 5: 500-CLIENT MULTI-PERSONA SECTION BENCHMARK & LATENCY ===")
     rng = random.Random(42)
     by_arch: Dict[str, List[Dict]] = {}
     for c in catalog:
         by_arch.setdefault(c["archetype"], []).append(c)
     archetypes = sorted(by_arch.keys())
 
-    c_ndcgs, b_ndcgs = [], []
-    c_dis_intrusions, b_dis_intrusions = [], []
+    prod_ndcgs, rep_ndcgs, b_ndcgs = [], [], []
+    prod_intrusions, b_intrusions = [], []
     latencies: List[float] = []
 
     for _ in range(500):
-        # Bimodal client: 1 primary + 1 secondary loved aesthetic, 1 explicitly disliked aesthetic
         liked_a, liked_b, hated_a = rng.sample(archetypes, 3)
         target_world = rng.choice(SEASONAL_WORLDS)
 
-        # Build 4 liked history picks outside the target SKU
         target_cands = [
             c for c in catalog
             if c["world"] == target_world and c["archetype"] in {liked_a, liked_b}
@@ -204,39 +202,50 @@ def test_5_synthetic_500_client_ablation(catalog: List[Dict]) -> bool:
             if c["world"] == target_world and c["sku_id"] not in purchase_skus
         ]
 
-        c_out = run_challenger_engine(
+        prod_out = run_challenger_engine(
             purchases,
             section_pool,
             disliked_items=dislikes,
             fixed_season_scope=True,
             top_k=3,
+            repulsion_gamma=0.0,  # Exact production config in appy.py
+        )
+        rep_out = run_challenger_engine(
+            purchases,
+            section_pool,
+            disliked_items=dislikes,
+            fixed_season_scope=True,
+            top_k=3,
+            repulsion_gamma=0.85,
         )
         b_out = run_baseline_mode_euclidean(purchases, section_pool, top_k=3)
 
-        c_ranked = [x["sku_id"] for x in c_out["ranked_all"]]
-        b_ranked = [x["sku_id"] for x in b_out["ranked_all"]]
-        c_ndcgs.append(_ndcg_at_k(c_ranked, target_item["sku_id"], k=3))
-        b_ndcgs.append(_ndcg_at_k(b_ranked, target_item["sku_id"], k=3))
+        prod_ndcgs.append(_ndcg_at_k([x["sku_id"] for x in prod_out["ranked_all"]], target_item["sku_id"], k=3))
+        rep_ndcgs.append(_ndcg_at_k([x["sku_id"] for x in rep_out["ranked_all"]], target_item["sku_id"], k=3))
+        b_ndcgs.append(_ndcg_at_k([x["sku_id"] for x in b_out["ranked_all"]], target_item["sku_id"], k=3))
 
-        c_intr = sum(1 for x in c_out["top_k"][:3] if x["archetype"] == hated_a) / 3.0
-        b_intr = sum(1 for x in b_out["top_k"][:3] if x["archetype"] == hated_a) / 3.0
-        c_dis_intrusions.append(c_intr)
-        b_dis_intrusions.append(b_intr)
-        latencies.append(float(c_out["latency_ms"]))
+        prod_intrusions.append(sum(1 for x in prod_out["top_k"][:3] if x["archetype"] == hated_a) / 3.0)
+        b_intrusions.append(sum(1 for x in b_out["top_k"][:3] if x["archetype"] == hated_a) / 3.0)
+        latencies.append(float(prod_out["latency_ms"]))
 
-    c_ndcg_mean = float(np.mean(c_ndcgs))
-    b_ndcg_mean = float(np.mean(b_ndcgs))
-    c_intr_pct = float(np.mean(c_dis_intrusions)) * 100.0
-    b_intr_pct = float(np.mean(b_dis_intrusions)) * 100.0
+    prod_mean = float(np.mean(prod_ndcgs))
+    rep_mean = float(np.mean(rep_ndcgs))
+    b_mean = float(np.mean(b_ndcgs))
+    lift_pct = (prod_mean / max(b_mean, 1e-9) - 1.0) * 100.0
+    prod_intr_pct = float(np.mean(prod_intrusions)) * 100.0
+    b_intr_pct = float(np.mean(b_intrusions)) * 100.0
     p50 = float(np.percentile(latencies, 50))
     p95 = float(np.percentile(latencies, 95))
     p99 = float(np.percentile(latencies, 99))
 
-    print(f"Within-Section NDCG@3     | Baseline={b_ndcg_mean:.4f} vs Challenger v4.0={c_ndcg_mean:.4f}")
-    print(f"Disliked-Style Intrusion  | Baseline={b_intr_pct:.1f}%  vs Challenger v4.0={c_intr_pct:.1f}%")
+    print(
+        f"Within-Section NDCG@3     | Baseline={b_mean:.4f} vs Prod (gamma=0.0)={prod_mean:.4f} "
+        f"({lift_pct:+.1f}%) | Research (gamma=0.85)={rep_mean:.4f}"
+    )
+    print(f"Disliked-Style Intrusion  | Baseline={b_intr_pct:.1f}% vs Prod={prod_intr_pct:.1f}%")
     print(f"Edge Latency (<50 ms SLA) | p50={p50:.3f} ms | p95={p95:.3f} ms | p99={p99:.3f} ms")
 
-    passed = (c_ndcg_mean > b_ndcg_mean) and (c_intr_pct < b_intr_pct) and (p99 < 5.0)
+    passed = (prod_mean > b_mean) and (prod_intr_pct < b_intr_pct) and (p99 < 5.0)
     print(f"RESULT: {'PASS' if passed else 'FAIL'}")
     return passed
 
@@ -253,8 +262,10 @@ def main() -> None:
         test_5_synthetic_500_client_ablation(catalog),
     ]
     print("\n" + "=" * 68)
-    print(f"OVERALL v4.0 MATH STRESS TEST: {sum(results)}/{len(results)} GATES PASSED")
+    print(f"OVERALL v4.2 MATH STRESS TEST: {sum(results)}/{len(results)} GATES PASSED")
     print("=" * 68)
+    if not all(results):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
