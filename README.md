@@ -39,12 +39,13 @@ All 6 production gates verified (run against containerized PostgreSQL `1.0 CPU` 
 | **Client-Safe Lookbook Stripping** | `0` leaked internal fields (`scores`, `bin_location`, `stock_qty`, `rfid`) | **PASS** |
 | **Size-Scoped Concurrent `/reserve`** | `18` simultaneous pulls on `avail=3` → `3` `200 OK`, `15` `409 Conflict` | **PASS** |
 | **Same-Week `RETURN`, Atomic `SOLD` & GDPR Art. 17** | Deterministic `seq` return netting; `SOLD` decrements stock & releases lock; erased token → `HTTP 410` on `/walkin`, `/reserve`, and `/outcome` | **PASS** |
-| **End-to-End HTTP Latency (`<50 ms` SLA)** | Sub-50 ms end-to-end SLA verified across 40 consecutive requests | **PASS** |
+| **End-to-End HTTP Latency (`<50 ms` SLA)** | `p50 = 10.80 ms` \| `p95 = 13.23 ms` \| `p99 = 13.78 ms` across 40 consecutive requests | **PASS** |
 
 ### 2. Core Pure-NumPy Engine Benchmark (`stress_test_math.py`)
+
 * **Within-Section NDCG@3 (500 Multi-Persona Clients, Production `repulsion_gamma=0.0`):** `0.2298` vs. `.mode() + Weighted L2` Baseline `0.2033` (**`+13.0%` lift**; research `gamma=0.85`: `0.2303`)
 * **Disliked-Style Intrusion:** `16.8%` vs. Baseline `18.2%`
-* **Pure-NumPy Scoring Latency:** `p50 = 0.877 ms` | `p95 = 1.403 ms` | `p99 = 1.485 ms`
+* **Pure-NumPy Scoring Latency:** `p50 = 1.368 ms` | `p95 = 2.571 ms` | `p99 = 3.338 ms`
 * **Cross-Season Cold-Start Transfer:** Winter-only quiet-luxury clients cleanly receive `Logo = 1` Evening & Gala recommendations with `0` brand faux-pas
 
 ---
